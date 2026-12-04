@@ -1,27 +1,93 @@
-import { exec } from "node:child_process";
+import { exec, execFile } from "node:child_process";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { arch, platform, release, type } from "node:os";
 import { dirname, join } from "node:path";
+import OpenAI from "openai";
 
-interface Message {
-  role: "system" | "user" | "assistant";
-  content: string;
-}
+import type {
+  ChatCompletionMessage,
+  ChatCompletionMessageParam,
+  ChatCompletionTool,
+} from "openai/resources/chat/completions";
 
-async function sendMessages(conversation: Message[]) {
-  const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${process.env["OPENROUTER_API_KEY"]!}`,
-      "Content-Type": "application/json",
+type Message = ChatCompletionMessageParam;
+
+const client = new OpenAI({
+  baseURL: "https://openrouter.ai/api/v1",
+  apiKey: process.env["OPENROUTER_API_KEY"],
+});
+
+const toolDefinitions: ChatCompletionTool[] = [
+  {
+    type: "function",
+    function: {
+      name: "read",
+      description: "Read a file's contents.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Path to the file to read." },
+        },
+        required: ["path"],
+      },
     },
-    body: JSON.stringify({
-      model: "deepseek/deepseek-v4.1-flash-1017",
-      max_tokens: 4000,
-      messages: conversation,
-    }),
+  },
+  {
+    type: "function",
+    function: {
+      name: "write",
+      description: "Create or overwrite a file.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Path to the file to write." },
+          content: { type: "string", description: "Full content to write." },
+        },
+        required: ["path", "content"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "edit",
+      description: "Replace exact text in a file. oldText must appear exactly once.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Path to the file to edit." },
+          oldText: { type: "string", description: "Exact text to replace." },
+          newText: { type: "string", description: "Replacement text." },
+        },
+        required: ["path", "oldText", "newText"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "bash",
+      description: "Run a shell command.",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string", description: "Shell command to execute." },
+          timeout: { type: "number", description: "Optional timeout in milliseconds." },
+        },
+        required: ["command"],
+      },
+    },
+  },
+];
+
+async function sendMessages(conversation: Message[]): Promise<ChatCompletionMessage> {
+  const completion = await client.chat.completions.create({
+    model: "deepseek/deepseek-v4.1-flash-1017",
+    max_tokens: 4000,
+    messages: conversation,
+    tools: toolDefinitions,
   });
-  const data = await response.json()
-  return data.choices[0].message.content;
+  return completion.choices[0]!.message;
 }
 
 const tools: Record<string, (input: any) => Promise<string>> = {
@@ -36,57 +102,67 @@ const tools: Record<string, (input: any) => Promise<string>> = {
     await writeFile(path, content.replace(oldText, newText), "utf8");
     return `edit: updated ${path}`;
   },
-  bash: ({ command }) => new Promise((resolve) => {
-    exec(command, (_error, stdout, stderr) => {
+  bash: ({ command, timeout }) => new Promise((resolve) => {
+    exec(command, { timeout }, (_error, stdout, stderr) => {
       resolve(`${stdout}${stderr}`.trim() || "(no output)");
     });
   }),
 };
 
-function extractToolCall(text: string): (() => Promise<string>) | null {
-  for (const line of text.split("\n")) {
-    const match = line.trim().match(/^tool:\s*(\w+)\((.*)\)$/);
-    if (!match) continue;
-    const name = match[1]!;
-    const rawArgs = match[2]!;
-    return async () => {
-      if (!Object.hasOwn(tools, name)) {
-        return `tool_result(${JSON.stringify(`Error: unknown tool "${name}". Available tools: ${Object.keys(tools).join(", ")}`)})`;
-      }
-      let input: unknown;
-      try {
-        input = JSON.parse(rawArgs);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return `tool_result(${JSON.stringify(`Error: invalid JSON arguments for "${name}": ${message}`)})`;
-      }
-      try {
-        const result = await tools[name]!(input);
-        return `tool_result(${JSON.stringify(result)})`;
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return `tool_result(${JSON.stringify(`Error running "${name}": ${message}`)})`;
-      }
-    };
+async function executeTool(name: string, rawArgs: string): Promise<string> {
+  if (!Object.hasOwn(tools, name)) {
+    return `Error: unknown tool "${name}". Available tools: ${Object.keys(tools).join(", ")}`;
   }
-  return null;
+  let input: unknown;
+  try {
+    input = JSON.parse(rawArgs);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `Error: invalid JSON arguments for "${name}": ${message}`;
+  }
+  try {
+    return await tools[name]!(input);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `Error running "${name}": ${message}`;
+  }
 }
 
+function isGitRepository(): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile("git", ["rev-parse", "--is-inside-work-tree"], (error, stdout) => {
+      resolve(!error && stdout.trim() === "true");
+    });
+  });
+}
+
+async function readProjectInstructions(): Promise<string | null> {
+  try {
+    const content = (await readFile(join(process.cwd(), "AGENTS.md"), "utf8")).trim();
+    return content || null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+const today = new Date().toLocaleDateString("en-CA");
+const osInfo = `${platform()} (${type()} ${release()}, ${arch()})`;
+const inGitRepo = await isGitRepository();
+const projectInstructions = await readProjectInstructions();
+
 const systemPrompt = `You are a coding assistant operating inside a coding agent harness. Help users inspect files, run commands, and modify code.
-<tools>
-- read: Read a file's contents. Arguments: { "path": string }.
-- write: Create or overwrite a file. Arguments: { "path": string, "content": string }.
-- edit: Replace exact text in a file. oldText must appear exactly once. Arguments: { "path": string, "oldText": string, "newText": string }.
-- bash: Run a shell command. Arguments: { "command": string, "timeout"?: number (ms) }.
 
-When you want to use a tool, reply with exactly one line in the format:
-tool: NAME({"arg": "value"})
-Use compact single-line JSON with double quotes. After you receive a tool_result(...) message, continue the task. If no tool is needed, just respond normally with your answer.
-</tools>
-
-<cwd>
-${process.cwd().replace(/\\/g, "/")}
-</cwd>
+<environment>
+Date: ${today}
+Operating system: ${osInfo}
+Working directory: ${process.cwd().replace(/\\/g, "/")}
+Git repository: ${inGitRepo ? "yes" : "no"}
+</environment>${
+  projectInstructions
+    ? `\n\n<project_instructions>\n${projectInstructions}\n</project_instructions>`
+    : ""
+}
 `;
 
 function parseResumeArg(argv: string[]): string | null {
@@ -112,38 +188,31 @@ function parseResumeArg(argv: string[]): string | null {
   return null;
 }
 
-function parseToolResult(content: string): string | null {
-  if (!content.startsWith("tool_result(") || !content.endsWith(")")) return null;
-  try {
-    const parsed = JSON.parse(content.slice("tool_result(".length, -1));
-    return typeof parsed === "string" ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
 async function detectDiskDrift(messages: Message[]): Promise<string[]> {
+  const toolResultsById = new Map<string, string>();
+  for (const msg of messages) {
+    if (msg.role === "tool" && typeof msg.content === "string") {
+      toolResultsById.set(msg.tool_call_id, msg.content);
+    }
+  }
+
   const lastKnownContent = new Map<string, string>();
-  for (let i = 0; i < messages.length - 1; i++) {
-    const msg = messages[i]!;
-    const next = messages[i + 1]!;
-    if (msg.role !== "assistant" || next.role !== "user") continue;
+  for (const msg of messages) {
+    if (msg.role !== "assistant" || !msg.tool_calls) continue;
+    for (const call of msg.tool_calls) {
+      if (call.type !== "function") continue;
+      const resultText = toolResultsById.get(call.id);
+      if (resultText === undefined || resultText.startsWith("Error")) continue;
 
-    const resultText = parseToolResult(next.content);
-    if (resultText === null || resultText.startsWith("Error")) continue;
-
-    for (const line of msg.content.split("\n")) {
-      const match = line.trim().match(/^tool:\s*(\w+)\((.*)\)$/);
-      if (!match) continue;
-      const name = match[1]!;
       let input: Record<string, unknown>;
       try {
-        input = JSON.parse(match[2]!);
+        input = JSON.parse(call.function.arguments);
       } catch {
         continue;
       }
       if (typeof input?.path !== "string") continue;
 
+      const name = call.function.name;
       if (name === "read") {
         lastKnownContent.set(input.path, resultText);
       } else if (name === "write" && typeof input.content === "string") {
@@ -224,15 +293,21 @@ async function runLoop(prompt: string): Promise<void> {
   await addMessage({ role: "user", content: fullPrompt });
   while (true) {
     const reply = await sendMessages(conversation);
-    await addMessage({ role: "assistant", content: reply });
-    console.log(reply);
+    await addMessage(reply);
+    if (reply.content) console.log(reply.content);
 
-    const toolCall = extractToolCall(reply);
-    if (toolCall === null) break;
+    const toolCalls = reply.tool_calls ?? [];
+    if (toolCalls.length === 0) break;
 
-    const output = await toolCall();
-    await addMessage({ role: "user", content: output });
-    console.log(formatToolResult(output));
+    for (const call of toolCalls) {
+      if (call.type !== "function") continue;
+      const { name, arguments: rawArgs } = call.function;
+      console.log(`[tool] ${name}(${rawArgs})`);
+
+      const output = await executeTool(name, rawArgs);
+      await addMessage({ role: "tool", tool_call_id: call.id, content: output });
+      console.log(formatToolResult(output));
+    }
   }
 }
 

@@ -89,11 +89,99 @@ ${process.cwd().replace(/\\/g, "/")}
 </cwd>
 `;
 
-const sessionLogPath = join(
-  "sessions",
-  `session-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`,
-);
+function parseResumeArg(argv: string[]): string | null {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--resume") {
+      const value = argv[i + 1];
+      if (!value) {
+        console.error("Usage: node coding-harness/src/loop.ts [--resume <session.jsonl>]");
+        process.exit(1);
+      }
+      return value;
+    }
+    if (arg.startsWith("--resume=")) {
+      const value = arg.slice("--resume=".length);
+      if (!value) {
+        console.error("Usage: node coding-harness/src/loop.ts [--resume <session.jsonl>]");
+        process.exit(1);
+      }
+      return value;
+    }
+  }
+  return null;
+}
+
+function parseToolResult(content: string): string | null {
+  if (!content.startsWith("tool_result(") || !content.endsWith(")")) return null;
+  try {
+    const parsed = JSON.parse(content.slice("tool_result(".length, -1));
+    return typeof parsed === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function detectDiskDrift(messages: Message[]): Promise<string[]> {
+  const lastKnownContent = new Map<string, string>();
+  for (let i = 0; i < messages.length - 1; i++) {
+    const msg = messages[i]!;
+    const next = messages[i + 1]!;
+    if (msg.role !== "assistant" || next.role !== "user") continue;
+
+    const resultText = parseToolResult(next.content);
+    if (resultText === null || resultText.startsWith("Error")) continue;
+
+    for (const line of msg.content.split("\n")) {
+      const match = line.trim().match(/^tool:\s*(\w+)\((.*)\)$/);
+      if (!match) continue;
+      const name = match[1]!;
+      let input: Record<string, unknown>;
+      try {
+        input = JSON.parse(match[2]!);
+      } catch {
+        continue;
+      }
+      if (typeof input?.path !== "string") continue;
+
+      if (name === "read") {
+        lastKnownContent.set(input.path, resultText);
+      } else if (name === "write" && typeof input.content === "string") {
+        lastKnownContent.set(input.path, input.content);
+      } else if (
+        name === "edit" &&
+        typeof input.oldText === "string" &&
+        typeof input.newText === "string" &&
+        lastKnownContent.has(input.path)
+      ) {
+        lastKnownContent.set(
+          input.path,
+          lastKnownContent.get(input.path)!.replace(input.oldText, input.newText),
+        );
+      }
+    }
+  }
+
+  const changes: string[] = [];
+  for (const [filePath, loggedContent] of lastKnownContent) {
+    try {
+      const currentContent = await readFile(filePath, "utf8");
+      if (currentContent !== loggedContent) {
+        changes.push(`modified: ${filePath}`);
+      }
+    } catch {
+      changes.push(`deleted or unreadable: ${filePath}`);
+    }
+  }
+  return changes;
+}
+
+const resumePath = parseResumeArg(process.argv.slice(2));
+const sessionLogPath =
+  resumePath ??
+  join("sessions", `session-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`);
 const conversation: Message[] = [];
+let pendingResumeNote: string | null = null;
 
 async function addMessage(message: Message): Promise<void> {
   conversation.push(message);
@@ -105,12 +193,35 @@ function formatToolResult(output: string, maxLength = 300): string {
   return `${output.slice(0, maxLength)}... (${output.length} chars total)`;
 }
 
-await mkdir(dirname(sessionLogPath), { recursive: true });
-await addMessage({ role: "system", content: systemPrompt });
-console.log(`Session log: ${sessionLogPath}`);
+if (resumePath) {
+  const raw = await readFile(resumePath, "utf8");
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    conversation.push(JSON.parse(line) as Message);
+  }
+  if (conversation.length === 0) {
+    await addMessage({ role: "system", content: systemPrompt });
+  }
+  console.log(`Resumed session: ${sessionLogPath} (${conversation.length} messages)`);
+
+  const drift = await detectDiskDrift(conversation);
+  if (drift.length > 0) {
+    console.log(`Warning: files changed on disk since this session was logged:\n- ${drift.join("\n- ")}`);
+    pendingResumeNote =
+      `[Note: This session was resumed, and the following files changed on disk since they were last seen in this conversation:\n` +
+      `- ${drift.join("\n- ")}\n` +
+      `Re-read them before relying on earlier contents or editing them.]`;
+  }
+} else {
+  await mkdir(dirname(sessionLogPath), { recursive: true });
+  await addMessage({ role: "system", content: systemPrompt });
+  console.log(`Session log: ${sessionLogPath}`);
+}
 
 async function runLoop(prompt: string): Promise<void> {
-  await addMessage({ role: "user", content: prompt });
+  const fullPrompt = pendingResumeNote ? `${pendingResumeNote}\n\n${prompt}` : prompt;
+  pendingResumeNote = null;
+  await addMessage({ role: "user", content: fullPrompt });
   while (true) {
     const reply = await sendMessages(conversation);
     await addMessage({ role: "assistant", content: reply });

@@ -15,7 +15,7 @@ async function sendMessages(conversation: Message[]) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      model: "deepseek/deepseek-v4-flash",
+      model: "deepseek/deepseek-v4.1-flash-1017",
       max_tokens: 4000,
       messages: conversation,
     }),

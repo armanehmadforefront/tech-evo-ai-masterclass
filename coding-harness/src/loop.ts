@@ -1,6 +1,6 @@
 import { exec } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 interface Message {
   role: "system" | "user" | "assistant";
@@ -47,9 +47,27 @@ function extractToolCall(text: string): (() => Promise<string>) | null {
   for (const line of text.split("\n")) {
     const match = line.trim().match(/^tool:\s*(\w+)\((.*)\)$/);
     if (!match) continue;
-    const tool = tools[match[1]!]!;
-    const input = JSON.parse(match[2]!);
-    return async () => `tool_result(${JSON.stringify(await tool(input))})`;
+    const name = match[1]!;
+    const rawArgs = match[2]!;
+    return async () => {
+      if (!Object.hasOwn(tools, name)) {
+        return `tool_result(${JSON.stringify(`Error: unknown tool "${name}". Available tools: ${Object.keys(tools).join(", ")}`)})`;
+      }
+      let input: unknown;
+      try {
+        input = JSON.parse(rawArgs);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return `tool_result(${JSON.stringify(`Error: invalid JSON arguments for "${name}": ${message}`)})`;
+      }
+      try {
+        const result = await tools[name]!(input);
+        return `tool_result(${JSON.stringify(result)})`;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return `tool_result(${JSON.stringify(`Error running "${name}": ${message}`)})`;
+      }
+    };
   }
   return null;
 }
@@ -71,20 +89,39 @@ ${process.cwd().replace(/\\/g, "/")}
 </cwd>
 `;
 
-const conversation: Message[] = [{ role: "system", content: systemPrompt }];
+const sessionLogPath = join(
+  "sessions",
+  `session-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`,
+);
+const conversation: Message[] = [];
+
+async function addMessage(message: Message): Promise<void> {
+  conversation.push(message);
+  await appendFile(sessionLogPath, `${JSON.stringify(message)}\n`, "utf8");
+}
+
+function formatToolResult(output: string, maxLength = 300): string {
+  if (output.length <= maxLength) return output;
+  return `${output.slice(0, maxLength)}... (${output.length} chars total)`;
+}
+
+await mkdir(dirname(sessionLogPath), { recursive: true });
+await addMessage({ role: "system", content: systemPrompt });
+console.log(`Session log: ${sessionLogPath}`);
 
 async function runLoop(prompt: string): Promise<void> {
-  conversation.push({ role: "user", content: prompt });
+  await addMessage({ role: "user", content: prompt });
   while (true) {
     const reply = await sendMessages(conversation);
-    conversation.push({ role: "assistant", content: reply });
-    console.log(reply)
+    await addMessage({ role: "assistant", content: reply });
+    console.log(reply);
 
     const toolCall = extractToolCall(reply);
     if (toolCall === null) break;
 
     const output = await toolCall();
-    conversation.push({ role: "user", content: output });
+    await addMessage({ role: "user", content: output });
+    console.log(formatToolResult(output));
   }
 }
 

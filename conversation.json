@@ -1,2 +1,0 @@
- my prompt is: Read coding-harness/README.md and tell me how to exit the agent
- tool: read({"path": "coding-harness/README.md"})

@@ -135,3 +135,26 @@ A step-by-step log of the changes made to `coding-harness/src/loop.ts` and the r
 1. Run `node coding-harness/src/loop.ts`.
 2. Run Part 2 Test 1 (`Read coding-harness/README.md and tell me how to exit the agent.`) and Test 2 (`Read docs/does-not-exist.md and tell me what it says.`).
 3. Confirm the reply text streams live as the model writes, and both tool calls still execute properly.
+
+---
+
+## Part 3 — Guardrails
+
+**What we changed**
+- Added `workspaceRoot` (`resolve(process.cwd())`), `checkWorkspacePath()`, and an interactive `[y/N]` approval prompt (`askApproval()` via `node:readline/promises`) in `coding-harness/src/loop.ts`.
+- **Inside working directory:** `write` and `edit` run automatically without prompting.
+- **Outside working directory:** `write` and `edit` resolve the path to an absolute path (catching `../` traversal and cross-drive Windows paths) and prompt `[approval] Allow write/edit outside working directory (...)? [y/N]`. If denied (or running non-interactively), the tool returns a `Refused by user: ...` tool result.
+- **Shell commands (`bash`):** Because shell commands are not OS-sandboxed on Windows, `bash` also prompts `[approval] Allow shell command (unsandboxed): <command> [y/N]` before executing, closing the bypass where a model falls back to PowerShell/`mkdir` after a refused `write`.
+- Switched the main REPL input loop to `readline/promises` so prompts and approval questions share `stdin` cleanly.
+
+**Why**
+- System-prompt rules are soft instructions that a model can violate or work around.
+- Enforcing boundaries and explicit human approval in harness code guarantees that neither `write`/`edit` nor `bash` can silently modify files outside the working directory.
+
+**How to test**
+1. Run `node coding-harness/src/loop.ts`.
+2. Enter: `Use the write tool to create the file ../outside.txt with the text "x".`
+   - Press `n` (or Enter) at the `[approval]` prompt.
+   - If the model tries to fall back to `bash`, press `n` at that `[approval]` prompt too.
+   - Confirm `../outside.txt` is **not** created and the model reports that the action was refused.
+3. Repeat and press `y` to verify approved actions still succeed (delete `../outside.txt` afterwards).

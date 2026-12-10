@@ -1,7 +1,8 @@
 import { exec, execFile } from "node:child_process";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { arch, platform, release, type } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { createInterface } from "node:readline/promises";
 import OpenAI from "openai";
 
 import type {
@@ -153,23 +154,64 @@ async function sendMessages(conversation: Message[]): Promise<ChatCompletionMess
   return message;
 }
 
+const workspaceRoot = resolve(process.cwd());
+const rl = createInterface({ input: process.stdin, output: process.stdout });
+
+async function askApproval(action: string): Promise<boolean> {
+  if (!process.stdin.isTTY) return false;
+  try {
+    const answer = (await rl.question(`[approval] ${action} [y/N] `)).trim().toLowerCase();
+    return answer === "y" || answer === "yes";
+  } catch {
+    return false;
+  }
+}
+
+function checkWorkspacePath(targetPath: string): { fullPath: string; outside: boolean } {
+  const fullPath = resolve(workspaceRoot, targetPath);
+  const rel = relative(workspaceRoot, fullPath);
+  const outside =
+    rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../") || isAbsolute(rel);
+  return { fullPath, outside };
+}
+
 const tools: Record<string, (input: any) => Promise<string>> = {
   read: ({ path }) => readFile(path, "utf8"),
   write: async ({ path, content }) => {
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, content, "utf8");
+    const { fullPath, outside } = checkWorkspacePath(path);
+    if (outside) {
+      const approved = await askApproval(`Allow write outside working directory (${fullPath})?`);
+      if (!approved) {
+        return `Refused by user: writing "${path}" outside the working directory (${workspaceRoot}) was denied.`;
+      }
+    }
+    await mkdir(dirname(fullPath), { recursive: true });
+    await writeFile(fullPath, content, "utf8");
     return `write: wrote ${content.length} bytes to ${path}`;
   },
   edit: async ({ path, oldText, newText }) => {
-    const content = await readFile(path, "utf8");
-    await writeFile(path, content.replace(oldText, newText), "utf8");
+    const { fullPath, outside } = checkWorkspacePath(path);
+    if (outside) {
+      const approved = await askApproval(`Allow edit outside working directory (${fullPath})?`);
+      if (!approved) {
+        return `Refused by user: editing "${path}" outside the working directory (${workspaceRoot}) was denied.`;
+      }
+    }
+    const content = await readFile(fullPath, "utf8");
+    await writeFile(fullPath, content.replace(oldText, newText), "utf8");
     return `edit: updated ${path}`;
   },
-  bash: ({ command, timeout }) => new Promise((resolve) => {
-    exec(command, { timeout }, (_error, stdout, stderr) => {
-      resolve(`${stdout}${stderr}`.trim() || "(no output)");
+  bash: async ({ command, timeout }) => {
+    const approved = await askApproval(`Allow shell command (unsandboxed): ${command}`);
+    if (!approved) {
+      return `Refused by user: shell command "${command}" was not approved.`;
+    }
+    return new Promise((resolve) => {
+      exec(command, { timeout }, (_error, stdout, stderr) => {
+        resolve(`${stdout}${stderr}`.trim() || "(no output)");
+      });
     });
-  }),
+  },
 };
 
 async function executeTool(name: string, rawArgs: string): Promise<string> {
@@ -373,11 +415,15 @@ async function runLoop(prompt: string): Promise<void> {
   }
 }
 
-process.stdin.setEncoding("utf8");
-process.stdout.write("> ");
-for await (const chunk of process.stdin as AsyncIterable<string>) {
-  const prompt = chunk.trim();
+while (true) {
+  let line: string;
+  try {
+    line = await rl.question("> ");
+  } catch {
+    break;
+  }
+  const prompt = line.trim();
   if (prompt) await runLoop(prompt);
-  process.stdout.write("> ");
 }
+rl.close();
 console.error(JSON.stringify(conversation));

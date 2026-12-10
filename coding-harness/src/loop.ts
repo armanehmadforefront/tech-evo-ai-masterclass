@@ -81,13 +81,76 @@ const toolDefinitions: ChatCompletionTool[] = [
 ];
 
 async function sendMessages(conversation: Message[]): Promise<ChatCompletionMessage> {
-  const completion = await client.chat.completions.create({
+  const stream = await client.chat.completions.create({
     model: "deepseek/deepseek-v4.1-flash-1017",
     max_tokens: 4000,
     messages: conversation,
     tools: toolDefinitions,
+    stream: true,
   });
-  return completion.choices[0]!.message;
+
+  let content = "";
+  let reasoning = "";
+  let reasoningContent = "";
+  const reasoningDetails: unknown[] = [];
+  const toolCallsByIndex = new Map<
+    number,
+    { id: string; type: "function"; function: { name: string; arguments: string } }
+  >();
+
+  for await (const chunk of stream) {
+    const delta = chunk.choices[0]?.delta;
+    if (!delta) continue;
+
+    if (delta.content) {
+      process.stdout.write(delta.content);
+      content += delta.content;
+    }
+
+    const extra = delta as Record<string, unknown>;
+    if (typeof extra["reasoning"] === "string") {
+      reasoning += extra["reasoning"];
+    }
+    if (typeof extra["reasoning_content"] === "string") {
+      reasoningContent += extra["reasoning_content"];
+    }
+    if (Array.isArray(extra["reasoning_details"])) {
+      reasoningDetails.push(...extra["reasoning_details"]);
+    }
+
+    if (delta.tool_calls) {
+      for (const part of delta.tool_calls) {
+        const entry = toolCallsByIndex.get(part.index) ?? {
+          id: "",
+          type: "function" as const,
+          function: { name: "", arguments: "" },
+        };
+        if (part.id) entry.id += part.id;
+        if (part.function?.name) entry.function.name += part.function.name;
+        if (part.function?.arguments) entry.function.arguments += part.function.arguments;
+        toolCallsByIndex.set(part.index, entry);
+      }
+    }
+  }
+
+  if (content && !content.endsWith("\n")) {
+    process.stdout.write("\n");
+  }
+
+  const toolCalls = [...toolCallsByIndex.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([, call]) => call);
+
+  const message: ChatCompletionMessage & Record<string, unknown> = {
+    role: "assistant",
+    content: content || null,
+    refusal: null,
+    ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+    ...(reasoning ? { reasoning } : {}),
+    ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+    ...(reasoningDetails.length > 0 ? { reasoning_details: reasoningDetails } : {}),
+  };
+  return message;
 }
 
 const tools: Record<string, (input: any) => Promise<string>> = {
@@ -294,7 +357,6 @@ async function runLoop(prompt: string): Promise<void> {
   while (true) {
     const reply = await sendMessages(conversation);
     await addMessage(reply);
-    if (reply.content) console.log(reply.content);
 
     const toolCalls = reply.tool_calls ?? [];
     if (toolCalls.length === 0) break;

@@ -116,3 +116,22 @@ A step-by-step log of the changes made to `coding-harness/src/loop.ts` and the r
 **How to test**
 1. Run Part 2 Test 1 (`Read coding-harness/README.md and tell me how to exit the agent.`) and Test 2 (`Read docs/does-not-exist.md and tell me what it says.`).
 2. Ask the agent to read two files at once, e.g.: `Read README.md and coding-harness/README.md and compare what they cover.` Confirm both tool calls run in the same turn and appear in the session `.jsonl` log as `tool_calls` + `role: "tool"` messages.
+
+---
+
+## Part 3 — Stream replies
+
+**What we changed**
+- Enabled `stream: true` in `sendMessages()` (`client.chat.completions.create(...)`).
+- Printed each `delta.content` chunk to `process.stdout` immediately as it arrives, removing the duplicate `console.log(reply.content)` in `runLoop()`.
+- Reassembled streamed `delta.tool_calls` fragments by `index` (accumulating `id`, `function.name`, and `function.arguments`) so complete tool calls are executed only after the stream finishes.
+- Accumulated any streamed reasoning fields (`reasoning`, `reasoning_content`, `reasoning_details`) on the reconstructed assistant message stored in `conversation`.
+
+**Why**
+- Streaming shows the model's answer word-by-word as it is generated instead of making the user wait silently for the full response.
+- Because tool-call JSON arguments also arrive in chunks when streaming, collecting all pieces before calling `executeTool()` prevents partial-JSON parse errors.
+
+**How to test**
+1. Run `node coding-harness/src/loop.ts`.
+2. Run Part 2 Test 1 (`Read coding-harness/README.md and tell me how to exit the agent.`) and Test 2 (`Read docs/does-not-exist.md and tell me what it says.`).
+3. Confirm the reply text streams live as the model writes, and both tool calls still execute properly.

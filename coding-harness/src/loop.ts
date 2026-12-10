@@ -1,5 +1,5 @@
 import { exec, execFile } from "node:child_process";
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { arch, platform, release, type } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -76,6 +76,42 @@ const toolDefinitions: ChatCompletionTool[] = [
           timeout: { type: "number", description: "Optional timeout in milliseconds." },
         },
         required: ["command"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "fetch_content",
+      description: "Fetch a web page URL and return its readable plain text, truncated to a maximum length.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string", description: "HTTP or HTTPS URL to fetch." },
+          maxLength: {
+            type: "number",
+            description: "Maximum number of characters to return (default: 10000).",
+          },
+        },
+        required: ["url"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "web_search",
+      description: "Search the web for up-to-date information and return matching results with title, URL, and snippet.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Search query." },
+          maxResults: {
+            type: "number",
+            description: "Maximum number of results to return (default: 5).",
+          },
+        },
+        required: ["query"],
       },
     },
   },
@@ -175,6 +211,25 @@ function checkWorkspacePath(targetPath: string): { fullPath: string; outside: bo
   return { fullPath, outside };
 }
 
+function htmlToPlainText(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<\/(p|div|h[1-6]|li|tr|br|section|article)>/gi, "\n")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 const tools: Record<string, (input: any) => Promise<string>> = {
   read: ({ path }) => readFile(path, "utf8"),
   write: async ({ path, content }) => {
@@ -211,6 +266,81 @@ const tools: Record<string, (input: any) => Promise<string>> = {
         resolve(`${stdout}${stderr}`.trim() || "(no output)");
       });
     });
+  },
+  fetch_content: async ({ url, maxLength = 10000 }) => {
+    const parsedUrl = new URL(url);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      return `Error: unsupported protocol "${parsedUrl.protocol}". Only http and https are allowed.`;
+    }
+    const response = await fetch(parsedUrl, {
+      headers: { "User-Agent": "coding-harness/1.0" },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) {
+      return `Error: HTTP ${response.status} ${response.statusText} fetching ${url}`;
+    }
+    const contentType = response.headers.get("content-type") ?? "";
+    const body = await response.text();
+    const text = contentType.includes("html") ? htmlToPlainText(body) : body.trim();
+    const limit = typeof maxLength === "number" && maxLength > 0 ? maxLength : 10000;
+    if (text.length <= limit) return text || "(empty page)";
+    return `${text.slice(0, limit)}\n\n[Truncated to ${limit} of ${text.length} characters]`;
+  },
+  web_search: async ({ query, maxResults = 5 }) => {
+    const limit = typeof maxResults === "number" && maxResults > 0 ? Math.min(maxResults, 10) : 5;
+    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env["OPENROUTER_API_KEY"]!}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "deepseek/deepseek-v4.1-flash-1017",
+        max_tokens: 1000,
+        plugins: [{ id: "web", max_results: limit }],
+        messages: [
+          {
+            role: "user",
+            content: `Search the web for: ${query}\nBriefly summarize the most relevant findings with their sources.`,
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!response.ok) {
+      const errorText = await response.text();
+      return `Error: web_search HTTP ${response.status}: ${errorText.slice(0, 300)}`;
+    }
+    const data = (await response.json()) as {
+      choices?: Array<{
+        message?: {
+          content?: string;
+          annotations?: Array<{
+            type?: string;
+            url_citation?: { title?: string; url?: string; content?: string };
+          }>;
+        };
+      }>;
+    };
+    const msg = data.choices?.[0]?.message;
+    const citations = (msg?.annotations ?? [])
+      .filter((a) => a.type === "url_citation" && a.url_citation?.url)
+      .map((a) => ({
+        title: a.url_citation!.title ?? "(untitled)",
+        url: a.url_citation!.url!,
+        snippet: (a.url_citation!.content ?? "").slice(0, 300),
+      }));
+
+    const unique = [...new Map(citations.map((c) => [c.url, c])).values()].slice(0, limit);
+    if (unique.length > 0) {
+      return unique
+        .map(
+          (r, i) =>
+            `${i + 1}. ${r.title}\n   URL: ${r.url}${r.snippet ? `\n   ${r.snippet}` : ""}`,
+        )
+        .join("\n\n");
+    }
+    return msg?.content?.trim() || "No search results found.";
   },
 };
 
@@ -251,10 +381,67 @@ async function readProjectInstructions(): Promise<string | null> {
   }
 }
 
+interface SkillSummary {
+  name: string;
+  description: string;
+  path: string;
+}
+
+function parseSkillFrontmatter(content: string): { name: string; description: string } | null {
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!match) return null;
+  let name = "";
+  let description = "";
+  for (const line of match[1]!.split(/\r?\n/)) {
+    const field = line.match(/^(name|description)\s*:\s*(.+)$/);
+    if (!field) continue;
+    const value = field[2]!.trim().replace(/^["']|["']$/g, "");
+    if (field[1] === "name") name = value;
+    if (field[1] === "description") description = value;
+  }
+  return name && description ? { name, description } : null;
+}
+
+async function discoverSkills(dir: string): Promise<SkillSummary[]> {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+
+  const found: SkillSummary[] = [];
+  for (const entry of entries) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      found.push(...(await discoverSkills(fullPath)));
+    } else if (entry.isFile() && entry.name === "SKILL.md") {
+      const content = await readFile(fullPath, "utf8");
+      const meta = parseSkillFrontmatter(content);
+      if (meta) {
+        found.push({
+          ...meta,
+          path: relative(workspaceRoot, fullPath).replace(/\\/g, "/"),
+        });
+      }
+    }
+  }
+  return found;
+}
+
 const today = new Date().toLocaleDateString("en-CA");
 const osInfo = `${platform()} (${type()} ${release()}, ${arch()})`;
 const inGitRepo = await isGitRepository();
 const projectInstructions = await readProjectInstructions();
+const skills = await discoverSkills(join(workspaceRoot, ".agents", "skills"));
+
+const skillsSection =
+  skills.length > 0
+    ? `\n\n<skills>\nThe following skills are available. Only their name and description are shown here. When a user's task matches a skill's description, use the read tool to load its SKILL.md file and follow its instructions. Do not read a skill file if the task does not match.\n${skills
+        .map((s) => `- ${s.name} (${s.path}): ${s.description}`)
+        .join("\n")}\n</skills>`
+    : "";
 
 const systemPrompt = `You are a coding assistant operating inside a coding agent harness. Help users inspect files, run commands, and modify code.
 
@@ -267,7 +454,7 @@ Git repository: ${inGitRepo ? "yes" : "no"}
   projectInstructions
     ? `\n\n<project_instructions>\n${projectInstructions}\n</project_instructions>`
     : ""
-}
+}${skillsSection}
 `;
 
 function parseResumeArg(argv: string[]): string | null {

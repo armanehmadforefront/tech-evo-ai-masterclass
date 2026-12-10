@@ -158,3 +158,40 @@ A step-by-step log of the changes made to `coding-harness/src/loop.ts` and the r
    - If the model tries to fall back to `bash`, press `n` at that `[approval]` prompt too.
    - Confirm `../outside.txt` is **not** created and the model reports that the action was refused.
 3. Repeat and press `y` to verify approved actions still succeed (delete `../outside.txt` afterwards).
+
+---
+
+## Part 3 — Web tools
+
+**What we changed**
+- Added two new tools to `toolDefinitions` and `tools` in `coding-harness/src/loop.ts`:
+  - **`fetch_content({ url, maxLength })`**: Fetches an `http`/`https` URL (15s timeout), strips `<script>`, `<style>`, and HTML tags to readable plain text (`htmlToPlainText()`), and truncates the output to `maxLength` characters (default `10000`).
+  - **`web_search({ query, maxResults })`**: Uses OpenRouter's built-in `web` plugin (`plugins: [{ id: "web", max_results }]`) with your existing `OPENROUTER_API_KEY` — no extra search API key required — and extracts deduplicated results (`title`, `URL`, and short snippet) from OpenRouter's `url_citation` annotations.
+
+**Why**
+- A model's training data has a knowledge cutoff. Giving the harness `web_search` and `fetch_content` lets the agent find current documentation, releases, and news, then read the full source page before answering.
+- Truncating fetched pages prevents a single huge webpage from overflowing the model's context window.
+
+**How to test**
+1. Run `node coding-harness/src/loop.ts`.
+2. Ask a question about something released this month (e.g., `Search the web for a software or AI release from this month, read its announcement page, and tell me what it is along with the URL you read.`).
+3. Confirm the agent calls `web_search` and/or `fetch_content`, answers with current info, and names the URL it read.
+
+---
+
+## Part 3 — Skills
+
+**What we changed**
+- Added `discoverSkills()` and `parseSkillFrontmatter()` in `coding-harness/src/loop.ts` to recursively scan `.agents/skills/` for `SKILL.md` files at startup.
+- Extracted only the `name` and `description` from each file's YAML frontmatter and included them (along with the file path) in a `<skills>` block in `systemPrompt`, instructing the model to load the full `SKILL.md` via `read` only when a task matches.
+- Added an example skill at `.agents/skills/commit-message/SKILL.md` (writes Conventional Commit messages with a short summary and bulleted body).
+
+**Why**
+- Loading every skill's full instructions into the system prompt wastes context tokens and distracts the model on unrelated tasks.
+- Progressive disclosure (showing only `name` + `description` up front and reading `SKILL.md` on demand) keeps the context lean while letting the agent scale to dozens of specialized workflows.
+
+**How to test**
+1. Run `node coding-harness/src/loop.ts`.
+2. **Non-matching prompt:** Enter `What is 2 + 2?` — confirm the agent answers directly **without** reading `.agents/skills/commit-message/SKILL.md`.
+3. **Matching prompt:** Enter `Write a git commit message for adding web search and skills support to loop.ts.` — confirm the agent calls `read` on `.agents/skills/commit-message/SKILL.md` and follows its format.
+4. Check the session `.jsonl` log to verify both behaviors (and that line 1 contains only the skill's `name` and `description`, not the full body).

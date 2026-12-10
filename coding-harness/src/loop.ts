@@ -117,16 +117,59 @@ const toolDefinitions: ChatCompletionTool[] = [
   },
 ];
 
-async function sendMessages(conversation: Message[]): Promise<ChatCompletionMessage> {
-  const stream = await client.chat.completions.create({
-    model: "deepseek/deepseek-v4.1-flash-1017",
-    max_tokens: 4000,
-    messages: conversation,
-    tools: toolDefinitions,
-    stream: true,
-  });
+const useColor = Boolean(process.stdout.isTTY);
+const ansi = {
+  reset: useColor ? "\x1b[0m" : "",
+  bold: useColor ? "\x1b[1m" : "",
+  dim: useColor ? "\x1b[2m" : "",
+  cyan: useColor ? "\x1b[36m" : "",
+  green: useColor ? "\x1b[32m" : "",
+  yellow: useColor ? "\x1b[33m" : "",
+  magenta: useColor ? "\x1b[35m" : "",
+  red: useColor ? "\x1b[31m" : "",
+  gray: useColor ? "\x1b[90m" : "",
+};
+
+const ui = {
+  promptLabel: () => `${ansi.bold}${ansi.cyan}you >${ansi.reset} `,
+  banner: (text: string) => `${ansi.dim}${ansi.cyan}${text}${ansi.reset}`,
+  assistantHeader: () => `${ansi.bold}${ansi.green}assistant${ansi.reset}`,
+  toolCall: (name: string, rawArgs: string) =>
+    `${ansi.bold}${ansi.yellow}⚙ ${name}${ansi.reset} ${ansi.dim}${rawArgs}${ansi.reset}`,
+  toolResult: (text: string) => {
+    const isErr = text.startsWith("Error") || text.startsWith("Refused");
+    const color = isErr ? ansi.red : ansi.gray;
+    const prefix = `${color}  ↳ `;
+    return `${prefix}${text.replace(/\r?\n/g, `\n${color}    `)}${ansi.reset}`;
+  },
+  approvalPrompt: (action: string) =>
+    `${ansi.bold}${ansi.magenta}[approval]${ansi.reset} ${action} ${ansi.bold}[y/N]${ansi.reset} `,
+  warning: (text: string) => `${ansi.yellow}${text}${ansi.reset}`,
+};
+
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (!(error instanceof Error)) return false;
+  return error.name === "AbortError" || error.name === "APIUserAbortError";
+}
+
+async function sendMessages(
+  conversation: Message[],
+  signal?: AbortSignal,
+): Promise<ChatCompletionMessage> {
+  const stream = await client.chat.completions.create(
+    {
+      model: "deepseek/deepseek-v4.1-flash-1017",
+      max_tokens: 4000,
+      messages: conversation,
+      tools: toolDefinitions,
+      stream: true,
+    },
+    { signal },
+  );
 
   let content = "";
+  let printedHeader = false;
   let reasoning = "";
   let reasoningContent = "";
   const reasoningDetails: unknown[] = [];
@@ -136,10 +179,15 @@ async function sendMessages(conversation: Message[]): Promise<ChatCompletionMess
   >();
 
   for await (const chunk of stream) {
+    if (signal?.aborted) break;
     const delta = chunk.choices[0]?.delta;
     if (!delta) continue;
 
     if (delta.content) {
+      if (!printedHeader) {
+        process.stdout.write(`${ui.assistantHeader()}\n`);
+        printedHeader = true;
+      }
       process.stdout.write(delta.content);
       content += delta.content;
     }
@@ -192,11 +240,29 @@ async function sendMessages(conversation: Message[]): Promise<ChatCompletionMess
 
 const workspaceRoot = resolve(process.cwd());
 const rl = createInterface({ input: process.stdin, output: process.stdout });
+let activeTurnController: AbortController | null = null;
 
-async function askApproval(action: string): Promise<boolean> {
-  if (!process.stdin.isTTY) return false;
+function handleInterrupt(): void {
+  if (activeTurnController) {
+    if (!activeTurnController.signal.aborted) {
+      activeTurnController.abort();
+      process.stdout.write(`\n${ui.warning("[stopping turn...]")}\n`);
+    }
+  } else {
+    process.stdout.write(`\n${ui.banner("Exiting harness.")}\n`);
+    rl.close();
+  }
+}
+
+rl.on("SIGINT", handleInterrupt);
+process.on("SIGINT", handleInterrupt);
+
+async function askApproval(action: string, signal?: AbortSignal): Promise<boolean> {
+  if (!process.stdin.isTTY || signal?.aborted) return false;
   try {
-    const answer = (await rl.question(`[approval] ${action} [y/N] `)).trim().toLowerCase();
+    const answer = (await rl.question(ui.approvalPrompt(action), { signal }))
+      .trim()
+      .toLowerCase();
     return answer === "y" || answer === "yes";
   } catch {
     return false;
@@ -230,12 +296,15 @@ function htmlToPlainText(html: string): string {
     .trim();
 }
 
-const tools: Record<string, (input: any) => Promise<string>> = {
+const tools: Record<string, (input: any, signal?: AbortSignal) => Promise<string>> = {
   read: ({ path }) => readFile(path, "utf8"),
-  write: async ({ path, content }) => {
+  write: async ({ path, content }, signal) => {
     const { fullPath, outside } = checkWorkspacePath(path);
     if (outside) {
-      const approved = await askApproval(`Allow write outside working directory (${fullPath})?`);
+      const approved = await askApproval(
+        `Allow write outside working directory (${fullPath})?`,
+        signal,
+      );
       if (!approved) {
         return `Refused by user: writing "${path}" outside the working directory (${workspaceRoot}) was denied.`;
       }
@@ -244,10 +313,13 @@ const tools: Record<string, (input: any) => Promise<string>> = {
     await writeFile(fullPath, content, "utf8");
     return `write: wrote ${content.length} bytes to ${path}`;
   },
-  edit: async ({ path, oldText, newText }) => {
+  edit: async ({ path, oldText, newText }, signal) => {
     const { fullPath, outside } = checkWorkspacePath(path);
     if (outside) {
-      const approved = await askApproval(`Allow edit outside working directory (${fullPath})?`);
+      const approved = await askApproval(
+        `Allow edit outside working directory (${fullPath})?`,
+        signal,
+      );
       if (!approved) {
         return `Refused by user: editing "${path}" outside the working directory (${workspaceRoot}) was denied.`;
       }
@@ -256,25 +328,32 @@ const tools: Record<string, (input: any) => Promise<string>> = {
     await writeFile(fullPath, content.replace(oldText, newText), "utf8");
     return `edit: updated ${path}`;
   },
-  bash: async ({ command, timeout }) => {
-    const approved = await askApproval(`Allow shell command (unsandboxed): ${command}`);
+  bash: async ({ command, timeout }, signal) => {
+    const approved = await askApproval(`Allow shell command (unsandboxed): ${command}`, signal);
     if (!approved) {
       return `Refused by user: shell command "${command}" was not approved.`;
     }
     return new Promise((resolve) => {
-      exec(command, { timeout }, (_error, stdout, stderr) => {
-        resolve(`${stdout}${stderr}`.trim() || "(no output)");
+      exec(command, { timeout, signal }, (error, stdout, stderr) => {
+        if (signal?.aborted) {
+          resolve("Cancelled by user.");
+          return;
+        }
+        resolve(`${stdout}${stderr}`.trim() || (error ? `Error: ${error.message}` : "(no output)"));
       });
     });
   },
-  fetch_content: async ({ url, maxLength = 10000 }) => {
+  fetch_content: async ({ url, maxLength = 10000 }, signal) => {
     const parsedUrl = new URL(url);
     if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
       return `Error: unsupported protocol "${parsedUrl.protocol}". Only http and https are allowed.`;
     }
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(15000)])
+      : AbortSignal.timeout(15000);
     const response = await fetch(parsedUrl, {
       headers: { "User-Agent": "coding-harness/1.0" },
-      signal: AbortSignal.timeout(15000),
+      signal: combinedSignal,
     });
     if (!response.ok) {
       return `Error: HTTP ${response.status} ${response.statusText} fetching ${url}`;
@@ -286,8 +365,11 @@ const tools: Record<string, (input: any) => Promise<string>> = {
     if (text.length <= limit) return text || "(empty page)";
     return `${text.slice(0, limit)}\n\n[Truncated to ${limit} of ${text.length} characters]`;
   },
-  web_search: async ({ query, maxResults = 5 }) => {
+  web_search: async ({ query, maxResults = 5 }, signal) => {
     const limit = typeof maxResults === "number" && maxResults > 0 ? Math.min(maxResults, 10) : 5;
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(30000)])
+      : AbortSignal.timeout(30000);
     const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
       headers: {
@@ -305,7 +387,7 @@ const tools: Record<string, (input: any) => Promise<string>> = {
           },
         ],
       }),
-      signal: AbortSignal.timeout(30000),
+      signal: combinedSignal,
     });
     if (!response.ok) {
       const errorText = await response.text();
@@ -344,7 +426,7 @@ const tools: Record<string, (input: any) => Promise<string>> = {
   },
 };
 
-async function executeTool(name: string, rawArgs: string): Promise<string> {
+async function executeTool(name: string, rawArgs: string, signal?: AbortSignal): Promise<string> {
   if (!Object.hasOwn(tools, name)) {
     return `Error: unknown tool "${name}". Available tools: ${Object.keys(tools).join(", ")}`;
   }
@@ -356,8 +438,9 @@ async function executeTool(name: string, rawArgs: string): Promise<string> {
     return `Error: invalid JSON arguments for "${name}": ${message}`;
   }
   try {
-    return await tools[name]!(input);
+    return await tools[name]!(input, signal);
   } catch (error) {
+    if (isAbortError(error, signal)) return "Cancelled by user.";
     const message = error instanceof Error ? error.message : String(error);
     return `Error running "${name}": ${message}`;
   }
@@ -563,11 +646,13 @@ if (resumePath) {
   if (conversation.length === 0) {
     await addMessage({ role: "system", content: systemPrompt });
   }
-  console.log(`Resumed session: ${sessionLogPath} (${conversation.length} messages)`);
+  console.log(ui.banner(`Resumed session: ${sessionLogPath} (${conversation.length} messages)`));
 
   const drift = await detectDiskDrift(conversation);
   if (drift.length > 0) {
-    console.log(`Warning: files changed on disk since this session was logged:\n- ${drift.join("\n- ")}`);
+    console.log(
+      ui.warning(`Warning: files changed on disk since this session was logged:\n- ${drift.join("\n- ")}`),
+    );
     pendingResumeNote =
       `[Note: This session was resumed, and the following files changed on disk since they were last seen in this conversation:\n` +
       `- ${drift.join("\n- ")}\n` +
@@ -576,36 +661,73 @@ if (resumePath) {
 } else {
   await mkdir(dirname(sessionLogPath), { recursive: true });
   await addMessage({ role: "system", content: systemPrompt });
-  console.log(`Session log: ${sessionLogPath}`);
+  console.log(ui.banner(`Session log: ${sessionLogPath}`));
 }
+console.log(ui.banner("Tip: Press Ctrl+C during a turn to cancel it; press Ctrl+C at the prompt to exit."));
 
 async function runLoop(prompt: string): Promise<void> {
   const fullPrompt = pendingResumeNote ? `${pendingResumeNote}\n\n${prompt}` : prompt;
   pendingResumeNote = null;
   await addMessage({ role: "user", content: fullPrompt });
-  while (true) {
-    const reply = await sendMessages(conversation);
-    await addMessage(reply);
 
-    const toolCalls = reply.tool_calls ?? [];
-    if (toolCalls.length === 0) break;
+  const controller = new AbortController();
+  activeTurnController = controller;
+  try {
+    while (!controller.signal.aborted) {
+      let reply: ChatCompletionMessage;
+      try {
+        reply = await sendMessages(conversation, controller.signal);
+      } catch (error) {
+        if (isAbortError(error, controller.signal)) {
+          console.log(ui.warning("[turn cancelled]"));
+          return;
+        }
+        throw error;
+      }
 
-    for (const call of toolCalls) {
-      if (call.type !== "function") continue;
-      const { name, arguments: rawArgs } = call.function;
-      console.log(`[tool] ${name}(${rawArgs})`);
+      if (controller.signal.aborted) {
+        if (reply.content) await addMessage({ role: "assistant", content: reply.content });
+        console.log(ui.warning("[turn cancelled]"));
+        return;
+      }
 
-      const output = await executeTool(name, rawArgs);
-      await addMessage({ role: "tool", tool_call_id: call.id, content: output });
-      console.log(formatToolResult(output));
+      await addMessage(reply);
+
+      const toolCalls = reply.tool_calls ?? [];
+      if (toolCalls.length === 0) break;
+
+      for (const call of toolCalls) {
+        if (call.type !== "function") continue;
+        if (controller.signal.aborted) {
+          await addMessage({
+            role: "tool",
+            tool_call_id: call.id,
+            content: "Cancelled by user.",
+          });
+          continue;
+        }
+        const { name, arguments: rawArgs } = call.function;
+        console.log(ui.toolCall(name, rawArgs));
+
+        const output = await executeTool(name, rawArgs, controller.signal);
+        await addMessage({ role: "tool", tool_call_id: call.id, content: output });
+        console.log(ui.toolResult(formatToolResult(output)));
+      }
+
+      if (controller.signal.aborted) {
+        console.log(ui.warning("[turn cancelled]"));
+        return;
+      }
     }
+  } finally {
+    activeTurnController = null;
   }
 }
 
 while (true) {
   let line: string;
   try {
-    line = await rl.question("> ");
+    line = await rl.question(ui.promptLabel());
   } catch {
     break;
   }

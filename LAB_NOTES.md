@@ -195,3 +195,27 @@ A step-by-step log of the changes made to `coding-harness/src/loop.ts` and the r
 2. **Non-matching prompt:** Enter `What is 2 + 2?` — confirm the agent answers directly **without** reading `.agents/skills/commit-message/SKILL.md`.
 3. **Matching prompt:** Enter `Write a git commit message for adding web search and skills support to loop.ts.` — confirm the agent calls `read` on `.agents/skills/commit-message/SKILL.md` and follows its format.
 4. Check the session `.jsonl` log to verify both behaviors (and that line 1 contains only the skill's `name` and `description`, not the full body).
+
+---
+
+## Part 3 — A better UI
+
+**What we changed**
+- Added ANSI terminal styling helpers (`ui`) in `coding-harness/src/loop.ts` (automatically disabled when stdout is not a TTY) so each part of a turn is visually distinct:
+  - **User prompt**: bold cyan `you >`
+  - **Model text**: bold green `assistant` header + normal streamed reply text
+  - **Tool calls**: bold yellow `⚙ <name>` + dimmed JSON arguments
+  - **Tool results**: indented dim gray `↳ ...` block (or red for `Error` / `Refused`)
+  - **Approval prompts**: bold magenta `[approval]` prompt
+- Added `AbortController`-based turn cancellation (`activeTurnController` + `SIGINT` handlers on `rl` and `process`):
+  - Pressing **`Ctrl+C` during a turn** aborts the active OpenAI stream, `fetch`, `bash`, or approval prompt, logs `"Cancelled by user."` for any remaining tool calls so conversation history stays valid, and returns to `you >` without stopping the harness.
+  - Pressing **`Ctrl+C` at an idle `you >` prompt** closes `readline` cleanly and exits the harness.
+
+**Why**
+- Plain-text output blends user prompts, tool calls, tool output, and model answers together, making multi-step turns hard to read.
+- Being able to stop a runaway or slow turn without killing the whole session preserves your conversation and lets you immediately redirect the agent.
+
+**How to test**
+1. Run `node coding-harness/src/loop.ts` and send a prompt that uses a tool (e.g., `Read coding-harness/README.md and summarize it.`). Confirm the prompt, assistant text, tool call, and tool result each have distinct colors/styles.
+2. Send a long prompt (e.g., `Write a 500-word essay about TypeScript.`) and press **`Ctrl+C`** while it is streaming. Confirm you see `[turn cancelled]` and return to `you >` so you can immediately ask another question.
+3. Press **`Ctrl+C`** at the idle `you >` prompt to exit cleanly.
